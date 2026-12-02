@@ -419,3 +419,23 @@ img.avatar { object-fit: cover; background: #fff; }
 .lc-msg.mine .lc-text { background: rgba(0,124,188,0.07); border-radius: 10px; padding: 6px 10px; margin-left: -10px; }
 .lc-form { padding: 12px 14px; }
 @media (max-width: 860px) { .nav-badge { right: -12px; } }
+
+/* phones: keep every menu tab on screen */
+@media (max-width: 600px) {
+  .top-nav { gap: 14px; overflow-x: visible; flex-wrap: nowrap; padding-top: 4px; }
+  .top-nav a { font-size: 12px; padding: 6px 0; }
+  .nav-long { display: none; }
+  .nav-badge { top: -6px; right: -14px; }
+}
+@media (max-width: 360px) { .top-nav { gap: 10px; } .top-nav a { font-size: 11.5px; } }
+
+/* ---------- sign in and account ---------- */
+.nav-signin { color: var(--wf-blue) !important; }
+.auth-panel { max-width: 440px; margin: 0 auto 16px; }
+.auth-form { display: grid; gap: 12px; }
+.auth-form input { width: 100%; padding: 10px 12px; font-size: 16px; }
+.auth-form.inline { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); align-items: end; }
+.account-setup { border-color: rgba(0,124,188,0.35); background: rgba(0,124,188,0.04); }
+.account-setup h3 { color: var(--wf-blue-dark); }
+#account details summary { list-style: none; display: inline-flex; }
+#account details summary::-webkit-details-marker { display: none; }

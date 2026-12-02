@@ -63,7 +63,7 @@ export default {
     if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
     try {
       await ensureSchema(env);
-      return await route(request, env, ctx, url);
+      return await route(await withSession(env, request), env, ctx, url);
     } catch (err) {
       const status = err.status || 500;
       if (status === 500) console.error(err);
@@ -103,12 +103,15 @@ const SCHEMA = [
   'CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(from_team, to_team, id)',
   'CREATE TABLE IF NOT EXISTS league_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, team_id INTEGER NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL)',
   'CREATE TABLE IF NOT EXISTS league_reads (team_id INTEGER PRIMARY KEY, last_id INTEGER NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, team_id INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)',
+  'CREATE INDEX IF NOT EXISTS idx_sessions_team ON sessions(team_id)',
+  'CREATE TABLE IF NOT EXISTS login_attempts (k TEXT PRIMARY KEY, count INTEGER NOT NULL, window_start INTEGER NOT NULL)',
 ];
 let schemaReady = false;
 async function ensureSchema(env) {
   if (schemaReady) return;
   await env.DB.batch(SCHEMA.map((q) => env.DB.prepare(q))); // all IF NOT EXISTS, so safe to repeat
-  for (const q of ['ALTER TABLE teams ADD COLUMN logo TEXT', 'ALTER TABLE teams ADD COLUMN logo_v INTEGER', 'ALTER TABLE claims ADD COLUMN run_id INTEGER', 'ALTER TABLE players ADD COLUMN espn_id TEXT']) {
+  for (const q of ['ALTER TABLE teams ADD COLUMN logo TEXT', 'ALTER TABLE teams ADD COLUMN logo_v INTEGER', 'ALTER TABLE claims ADD COLUMN run_id INTEGER', 'ALTER TABLE players ADD COLUMN espn_id TEXT', 'ALTER TABLE teams ADD COLUMN pw_hash TEXT']) {
     try { await env.DB.prepare(q).run(); } catch { /* column already exists */ }
   }
   // One-time fix: players dropped to make room for waiver wins used to go back on waivers. They're free agents now.
@@ -199,13 +202,30 @@ async function route(req, env, ctx, url) {
   if (m === 'GET' && (mt = p.match(/^\/api\/players\/([^/]+)$/))) return json(await apiPlayer(env, decodeURIComponent(mt[1])));
   if (m === 'GET' && p === '/api/activity') return json(await apiActivity(env));
   if (m === 'POST' && p === '/api/presence') return json(await apiPresence(env, req, await body()));
+  if (m === 'POST' && p === '/api/auth/login') return apiLogin(env, req, await body());
+  if (m === 'POST' && p === '/api/auth/logout') return apiLogout(env, req);
   if (m === 'GET' && (mt = p.match(/^\/api\/logos\/(\d+)$/))) return serveLogo(env, Number(mt[1]));
 
   // Team owner (secret link token)
   if (p === '/api/me' || p.startsWith('/api/me/')) {
-    const team = await requireOwner(env, req);
-    if (m === 'GET' && p === '/api/me') return json({ team: { id: team.id, name: team.name, owner: team.owner, faab: team.faab, eliminated_week: team.eliminated_week } });
+    let team;
+    try { team = await requireOwner(env, req); } catch (e) {
+      // A stale or replaced link: clear the saved cookie so the browser stops sending it.
+      if (m === 'GET' && p === '/api/me' && e.status === 401) {
+        const r = json({ error: e.message }, 401);
+        r.headers.append('set-cookie', teamCookie(null));
+        return r;
+      }
+      throw e;
+    }
+    if (m === 'GET' && p === '/api/me') {
+      // Refresh the long-lived cookie on every visit.
+      const r = json({ team: { id: team.id, name: team.name, owner: team.owner, email: team.email || '', faab: team.faab, eliminated_week: team.eliminated_week, has_password: !!team.pw_hash }, token: team.token });
+      r.headers.append('set-cookie', teamCookie(team.token));
+      return r;
+    }
     if (m === 'POST' && p === '/api/me/lineup') return json(await setLineup(env, team, await body()));
+    if (m === 'POST' && p === '/api/me/password') return apiSetPassword(env, team, await body());
     if (m === 'GET' && p === '/api/me/unread') return json(await apiUnread(env, team));
     if (m === 'GET' && p === '/api/me/league-chat') return json(await apiLeagueChat(env, team, Number(url.searchParams.get('after') || 0)));
     if (m === 'POST' && p === '/api/me/league-chat') return json(await apiLeagueChatSend(env, team, await body()));
@@ -234,6 +254,7 @@ async function route(req, env, ctx, url) {
     if (m === 'POST' && p === '/api/admin/waivers') return json(await processWaivers(env));
     if (m === 'PUT' && (mt = p.match(/^\/api\/admin\/teams\/(\d+)$/))) return json(await adminUpdateTeam(env, Number(mt[1]), await body()));
     if (m === 'POST' && (mt = p.match(/^\/api\/admin\/teams\/(\d+)\/token$/))) return json(await adminNewToken(env, Number(mt[1])));
+    if (m === 'POST' && (mt = p.match(/^\/api\/admin\/teams\/(\d+)\/reset-password$/))) return json(await adminResetPassword(env, Number(mt[1])));
     if (m === 'POST' && (mt = p.match(/^\/api\/admin\/teams\/(\d+)\/cut$/))) return json(await adminCutTeam(env, Number(mt[1]), await body()));
     if (m === 'DELETE' && (mt = p.match(/^\/api\/admin\/teams\/(\d+)\/logo$/))) return json(await saveLogo(env, Number(mt[1]), null));
     if (m === 'POST' && (mt = p.match(/^\/api\/admin\/teams\/(\d+)\/players$/))) return json(await adminAddPlayer(env, Number(mt[1]), await body()));
@@ -250,8 +271,132 @@ function requireAdmin(env, req) {
   if (req.headers.get('x-admin-key') !== env.ADMIN_KEY) throw new HttpError(401, 'Commissioner key is incorrect.');
 }
 
+// The owner's private token comes from the page (header) or from a server-set cookie.
+// Safari wipes a site's local storage after about a week without visits, but keeps server-set cookies.
+const TEAM_COOKIE = 'gl_team';
+function teamToken(req) {
+  const h = req.headers.get('x-team-token');
+  if (h) return h;
+  const m = (req.headers.get('cookie') || '').match(/(?:^|;\s*)gl_team=([A-Za-z0-9]+)/);
+  return m ? m[1] : null;
+}
+const teamCookie = (token) => token
+  ? `${TEAM_COOKIE}=${token}; Path=/; Max-Age=34560000; HttpOnly; Secure; SameSite=Lax`
+  : `${TEAM_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
+
+// ---------------------------------------------------------------- passwords and sessions
+// Passwords: PBKDF2-SHA256 with a random salt per owner. 20,000 rounds keeps each check to a few
+// milliseconds of CPU, which matters on the free Workers plan; the attempt limits below do the rest.
+const PW_ITER = 20000;
+const SESSION_DAYS = 400;
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const unb64 = (str) => Uint8Array.from(atob(str), (c) => c.charCodeAt(0));
+
+async function pbkdf2(password, salt, iter) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  return crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, key, 256);
+}
+async function hashPassword(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  return `pbkdf2$${PW_ITER}$${b64(salt)}$${b64(await pbkdf2(password, salt, PW_ITER))}`;
+}
+async function checkPassword(password, stored) {
+  if (!stored) return false;
+  const [, iter, salt, hash] = stored.split('$');
+  const got = new Uint8Array(await pbkdf2(password, unb64(salt), Number(iter)));
+  const want = unb64(hash);
+  if (got.length !== want.length) return false;
+  let diff = 0;
+  for (let i = 0; i < got.length; i++) diff |= got[i] ^ want[i];
+  return diff === 0;
+}
+function validatePassword(pw) {
+  pw = String(pw || '');
+  if (pw.length < 8) throw new HttpError(400, 'Passwords need at least 8 characters.');
+  if (pw.length > 200) throw new HttpError(400, 'That password is too long.');
+  return pw;
+}
+
+const sessionCookie = (id) => id
+  ? `gl_session=${id}; Path=/; Max-Age=${SESSION_DAYS * 86400}; HttpOnly; Secure; SameSite=Lax`
+  : 'gl_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax';
+
+async function createSession(env, teamId) {
+  const id = [...crypto.getRandomValues(new Uint8Array(24))].map((x) => x.toString(16).padStart(2, '0')).join('');
+  const now = Date.now();
+  await env.DB.prepare('INSERT INTO sessions (id, team_id, created_at, expires_at) VALUES (?, ?, ?, ?)').bind(id, teamId, now, now + SESSION_DAYS * 86400e3).run();
+  return id;
+}
+
+// A signed-in session stands in for the private link: requests carry the team's token from then on.
+async function withSession(env, req) {
+  if (req.headers.get('x-team-token')) return req;
+  const m = (req.headers.get('cookie') || '').match(/(?:^|;\s*)gl_session=([a-f0-9]{48})/);
+  if (!m) return req;
+  const row = await env.DB.prepare('SELECT t.token FROM sessions s JOIN teams t ON t.id = s.team_id WHERE s.id = ? AND s.expires_at > ?').bind(m[1], Date.now()).first();
+  if (!row) return req;
+  const headers = new Headers(req.headers);
+  headers.set('x-team-token', row.token);
+  return new Request(req, { headers });
+}
+
+// At most 8 wrong passwords per email and 30 per network address in 15 minutes.
+async function tooManyAttempts(env, key, limit) {
+  const r = await env.DB.prepare('SELECT count, window_start FROM login_attempts WHERE k = ?').bind(key).first();
+  return !!r && Date.now() - r.window_start < 15 * 60e3 && r.count >= limit;
+}
+async function noteFailure(env, key) {
+  const now = Date.now();
+  await env.DB.prepare(`INSERT INTO login_attempts (k, count, window_start) VALUES (?, 1, ?)
+    ON CONFLICT(k) DO UPDATE SET count = CASE WHEN ? - window_start > 900000 THEN 1 ELSE count + 1 END,
+      window_start = CASE WHEN ? - window_start > 900000 THEN ? ELSE window_start END`).bind(key, now, now, now, now).run();
+}
+
+async function apiLogin(env, req, { email, password }) {
+  const em = String(email || '').trim().toLowerCase();
+  if (!em || !password) throw new HttpError(400, 'Enter your email and password.');
+  const ip = req.headers.get('cf-connecting-ip') || 'unknown';
+  if (await tooManyAttempts(env, `e:${em}`, 8) || await tooManyAttempts(env, `ip:${ip}`, 30)) {
+    throw new HttpError(429, 'Too many sign-in attempts. Wait 15 minutes and try again, or ask the commissioner to reset your password.');
+  }
+  const team = await env.DB.prepare('SELECT * FROM teams WHERE lower(trim(email)) = ? AND pw_hash IS NOT NULL').bind(em).first();
+  if (!team || !(await checkPassword(String(password), team.pw_hash))) {
+    await noteFailure(env, `e:${em}`);
+    await noteFailure(env, `ip:${ip}`);
+    throw new HttpError(401, "That email and password don't match. If you've never set a password, open your team link from the commissioner first.");
+  }
+  await env.DB.prepare('DELETE FROM login_attempts WHERE k = ?').bind(`e:${em}`).run();
+  const id = await createSession(env, team.id);
+  const r = json({ ok: true, team: { id: team.id, name: team.name }, token: team.token });
+  r.headers.append('set-cookie', sessionCookie(id));
+  r.headers.append('set-cookie', teamCookie(team.token));
+  return r;
+}
+
+async function apiLogout(env, req) {
+  const m = (req.headers.get('cookie') || '').match(/(?:^|;\s*)gl_session=([a-f0-9]{48})/);
+  if (m) await env.DB.prepare('DELETE FROM sessions WHERE id = ?').bind(m[1]).run();
+  const r = json({ ok: true });
+  r.headers.append('set-cookie', sessionCookie(null));
+  r.headers.append('set-cookie', teamCookie(null));
+  return r;
+}
+
+// Set a password from the private link, or change it (current password required once one exists).
+async function apiSetPassword(env, team, { password, current }) {
+  const pw = validatePassword(password);
+  if (!team.email) throw new HttpError(400, 'Your team has no email on file yet. Ask the commissioner to add it, since you sign in with it.');
+  if (team.pw_hash && !(await checkPassword(String(current || ''), team.pw_hash))) throw new HttpError(401, 'Your current password is not right.');
+  await env.DB.prepare('UPDATE teams SET pw_hash = ? WHERE id = ?').bind(await hashPassword(pw), team.id).run();
+  await env.DB.prepare('DELETE FROM sessions WHERE team_id = ?').bind(team.id).run(); // sign out other devices
+  const id = await createSession(env, team.id);
+  const r = json({ ok: true });
+  r.headers.append('set-cookie', sessionCookie(id));
+  return r;
+}
+
 async function requireOwner(env, req) {
-  const token = req.headers.get('x-team-token');
+  const token = teamToken(req);
   if (!token) throw new HttpError(401, 'Open your team link from the commissioner to manage your team.');
   const team = await env.DB.prepare('SELECT * FROM teams WHERE token = ?').bind(token).first();
   if (!team) throw new HttpError(401, 'Your team link is no longer valid. Ask the commissioner for a new one.');
@@ -585,7 +730,7 @@ async function apiTeam(env, id, req) {
   const wk = await buildWeek(env, s);
   const t = wk.teams.find((x) => x.id === id);
   if (!t) throw new HttpError(404, 'Team not found.');
-  const token = req.headers.get('x-team-token');
+  const token = teamToken(req);
   const row = await env.DB.prepare('SELECT token FROM teams WHERE id = ?').bind(id).first();
   const is_owner = !!token && row?.token === token;
   const history = (await env.DB.prepare(
@@ -622,7 +767,7 @@ async function apiGraveyard(env) {
 
 async function apiPlayers(env, url, req) {
   const s = await getSettings(env);
-  const token = req.headers.get('x-team-token');
+  const token = teamToken(req);
   const me = token ? await env.DB.prepare('SELECT id FROM teams WHERE token = ?').bind(token).first() : null;
   const pending = (await env.DB.prepare(`SELECT c.id, c.player_id, c.team_id, c.bid, c.drop_player_id, d.name AS drop_name
     FROM claims c LEFT JOIN players d ON d.id = c.drop_player_id WHERE c.status = 'pending'`).all()).results;
@@ -944,7 +1089,7 @@ async function apiPresence(env, req, body) {
   const vid = String(body.vid || '');
   if (!/^[a-z0-9]{8,40}$/i.test(vid)) throw new HttpError(400, 'Bad visitor id.');
   const page = PAGES.includes(body.page) ? body.page : 'live';
-  const token = req.headers.get('x-team-token');
+  const token = teamToken(req);
   const team = token ? await env.DB.prepare('SELECT id FROM teams WHERE token = ?').bind(token).first() : null;
   await env.DB.prepare(`INSERT INTO presence (vid, team_id, page, last_seen) VALUES (?, ?, ?, ?)
     ON CONFLICT(vid) DO UPDATE SET team_id = excluded.team_id, page = excluded.page, last_seen = excluded.last_seen`)
@@ -1084,7 +1229,7 @@ async function addFreeAgent(env, team, { player_id, drop_player_id }) {
   if (drop_player_id) {
     drop = roster.find((r) => r.player_id === drop_player_id);
     if (!drop) throw new HttpError(400, 'The player you chose to drop is not on your roster.');
-    if (isLocked(gameBy[drop.nfl], now)) throw new HttpError(409, `${drop.name} is locked and can't be dropped right now.`);
+    if (drop.slot !== 'IR' && isLocked(gameBy[drop.nfl], now)) throw new HttpError(409, `${drop.name} is locked and can't be dropped right now.`);
   }
   const activeNow = roster.filter((r) => r.slot !== 'IR').length;
   const activeAfter = activeNow + 1 - (drop && drop.slot !== 'IR' ? 1 : 0);
@@ -1119,7 +1264,7 @@ async function dropPlayer(env, team, { player_id }) {
   const drop = roster.find((r) => r.player_id === player_id);
   if (!drop) throw new HttpError(400, 'That player is not on your roster.');
   const gameBy = gameIndex(await loadGames(env, s.season, s.current_week));
-  if (isLocked(gameBy[drop.nfl], Date.now())) throw new HttpError(409, `${drop.name} is locked and can't be dropped right now.`);
+  if (drop.slot !== 'IR' && isLocked(gameBy[drop.nfl], Date.now())) throw new HttpError(409, `${drop.name} is locked and can't be dropped right now.`);
   await env.DB.batch(dropStatements(env, team, drop, s));
   return { ok: true };
 }
@@ -1265,7 +1410,7 @@ async function processWaivers(env) {
 
 async function adminOverview(env) {
   const s = await getSettings(env);
-  const teams = (await env.DB.prepare(`SELECT t.id, t.name, t.owner, t.email, t.token, t.faab, t.eliminated_week, t.logo_v,
+  const teams = (await env.DB.prepare(`SELECT t.id, t.name, t.owner, t.email, t.token, t.faab, t.eliminated_week, t.logo_v, (t.pw_hash IS NOT NULL) AS has_password,
       (SELECT COUNT(*) FROM rosters r WHERE r.team_id = t.id AND r.slot != 'IR') AS roster_size,
       (SELECT COUNT(*) FROM rosters r WHERE r.team_id = t.id AND r.slot = 'IR') AS ir_size FROM teams t ORDER BY t.name`).all()).results;
   const seen = Object.fromEntries((await env.DB.prepare('SELECT team_id, MAX(last_seen) AS t FROM presence WHERE team_id IS NOT NULL GROUP BY team_id').all()).results.map((r) => [r.team_id, r.t]));
@@ -1543,7 +1688,17 @@ async function adminNewToken(env, id) {
   const token = newToken();
   const r = await env.DB.prepare('UPDATE teams SET token = ? WHERE id = ?').bind(token, id).run();
   if (!r.meta.changes) throw new HttpError(404, 'Team not found.');
+  await env.DB.prepare('DELETE FROM sessions WHERE team_id = ?').bind(id).run(); // sign the team out everywhere
   return { ok: true, token };
+}
+
+// Clears the password, signs the team out everywhere and issues a fresh link to set a new one.
+async function adminResetPassword(env, id) {
+  const r = await adminNewToken(env, id);
+  await env.DB.prepare('UPDATE teams SET pw_hash = NULL WHERE id = ?').bind(id).run();
+  const t = await env.DB.prepare('SELECT email FROM teams WHERE id = ?').bind(id).first();
+  if (t?.email) await env.DB.prepare('DELETE FROM login_attempts WHERE k = ?').bind(`e:${t.email.trim().toLowerCase()}`).run();
+  return r;
 }
 
 async function adminReset(env, body) {

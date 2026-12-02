@@ -91,8 +91,16 @@ function eligibleSlots(pos, slots, flex) {
 
 async function loadMe() {
   state.me = null;
-  if (state.token) {
-    try { state.me = (await api('/api/me')).team; } catch (e) { if (e.status === 401) { localStorage.removeItem('gl_token'); state.token = null; } }
+  // Always ask: even if this browser lost its saved link, the server's login cookie may still sign the owner in.
+  try {
+    const r = await api('/api/me');
+    state.me = r.team;
+    if (r.token && r.token !== state.token) {
+      state.token = r.token;
+      try { localStorage.setItem('gl_token', r.token); } catch { /* private mode */ }
+    }
+  } catch (e) {
+    if (e.status === 401) { try { localStorage.removeItem('gl_token'); } catch { /* ignore */ } state.token = null; }
   }
   const link = document.getElementById('my-team-link');
   link.hidden = !state.me;
@@ -102,10 +110,21 @@ async function loadMe() {
     chatTab.id = 'league-chat-link';
     chatTab.href = '#chat';
     chatTab.dataset.view = 'chat';
-    chatTab.innerHTML = 'League Chat<span class="nav-badge" id="league-badge" hidden></span>';
+    chatTab.innerHTML = '<span class="nav-long">League </span>Chat<span class="nav-badge" id="league-badge" hidden></span>';
     document.querySelector('.top-nav').appendChild(chatTab);
   }
   chatTab.hidden = !state.me;
+  let signIn = document.getElementById('sign-in-link');
+  if (!signIn) {
+    signIn = document.createElement('a');
+    signIn.id = 'sign-in-link';
+    signIn.href = '#signin';
+    signIn.dataset.view = 'signin';
+    signIn.className = 'nav-signin';
+    signIn.textContent = 'Sign in';
+    document.querySelector('.top-nav').appendChild(signIn);
+  }
+  signIn.hidden = !!state.me;
   if (state.me) setTimeout(checkUnread, 500);
   if (state.me) link.href = `#team/${state.me.id}`;
 }
@@ -379,12 +398,14 @@ async function router() {
   state.dirty = false;
   try {
     if (view === 'live') { await renderLive(); state.timer = setInterval(() => renderLive().catch(() => {}), 30000); }
-    else if (view === 'team') { await renderTeam(Number(arg)); state.timer = setInterval(() => { if (!state.dirty && !state.openRow) renderTeam(Number(arg)).catch(() => {}); }, 30000); }
+    else if (view === 'team') { await renderTeam(Number(arg)); state.timer = setInterval(() => { const busy = document.activeElement && document.activeElement.matches('select, input, textarea');
+      if (!state.dirty && !state.openRow && !busy && !document.querySelector('dialog[open]')) renderTeam(Number(arg)).catch(() => {}); }, 30000); }
     else if (view === 'players') await renderPlayers();
     else if (view === 'graveyard') { location.replace('#live'); return; }
     else if (view === 'activity') await renderActivity();
     else if (view === 'chat') { await renderLeagueChat(); state.timer = setInterval(() => pollLeagueChat().catch(() => {}), 4000); }
     else if (view === 'admin') await renderAdmin();
+    else if (view === 'signin') renderSignIn();
     else location.replace('#live');
   } catch (e) {
     $app.innerHTML = `<section class="empty"><h1>This page didn't load</h1><p>${esc(e.message)}</p><button class="btn" id="retry">Try again</button></section>`;
@@ -468,7 +489,7 @@ async function renderTeam(id) {
     const opts = choices.map((s) => `<option ${s === cur ? 'selected' : ''}>${s}</option>`).join('');
     return `<td><select data-slot="${esc(p.id)}" aria-label="Slot for ${esc(p.name)}" ${p.locked ? 'disabled' : ''}>${opts}</select></td>`;
   };
-  const dropCell = (p) => (own ? `<td class="r"><button class="btn sm danger" data-drop="${esc(p.id)}" data-name="${esc(p.name)}" ${p.locked ? 'disabled' : ''}>Drop</button></td>` : '');
+  const dropCell = (p) => (own ? `<td class="r"><button class="btn sm danger" data-drop="${esc(p.id)}" data-name="${esc(p.name)}" ${p.locked && p.slot !== 'IR' ? 'disabled' : ''}>Drop</button></td>` : '');
   const prow = (p, slotLabel) => `<tr>
       <td class="slot">${esc(slotLabel)}</td>
       <td>${playerCell(p)}</td>
@@ -515,6 +536,7 @@ async function renderTeam(id) {
         { icon: 'list', color: 'red', value: `${rosterCount}/${d.roster_max}`, label: d.ir_max ? `Active, ${irPlayers.length}/${d.ir_max} IR` : 'Roster spots' },
       ], 'team-tiles')}
     </section>
+    ${d.is_owner && state.me && !state.me.has_password ? accountPanel() : ''}
     ${!t.eliminated_week && over > 0 ? `<div class="over-limit"><b>Over the roster limit.</b> This team has ${rosterCount} active players and the limit is ${d.roster_max}.
       ${own ? `Drop ${over} player${over > 1 ? 's' : ''} or move an injured player to IR before adding anyone.` : 'The owner needs to drop players before adding anyone.'}</div>` : ''}
     ${t.eliminated_week ? '' : `
@@ -528,9 +550,11 @@ async function renderTeam(id) {
     ${t.eliminated_week ? '' : '<h2>Player news <span class="muted" style="font-size:13px;font-weight:500">Past 7 days, via RotoWire on ESPN</span></h2><div class="panel" id="team-news"><p class="muted">Loading news</p></div>'}
     ${d.history.length ? `<h2>Weekly results</h2><div class="panel"><ul class="list">${d.history.map((h) => `
       <li><span>Week ${lw(h.week)}${h.eliminated ? ' <span class="badge cut">Cut</span>' : ''}</span><span class="num">${pts(h.points)} <span class="muted">rank ${h.rank}</span></span></li>`).join('')}</ul></div>` : ''}
-    ${d.is_owner ? '' : (state.me ? '' : `<p class="muted" style="margin-top:24px">Managing this team? Open the private link the commissioner sent you.</p>`)}`;
+    ${d.is_owner && state.me && state.me.has_password ? accountPanel() : ''}
+    ${d.is_owner ? '' : (state.me ? '' : `<p class="muted" style="margin-top:24px">Managing this team? <a href="#signin">Sign in</a>, or open the private link the commissioner sent you.</p>`)}`;
 
   bindPlayerLinks();
+  if (d.is_owner) bindAccountPanel(() => renderTeam(id));
   const newsBox = document.getElementById('team-news');
   if (newsBox) {
     api(`/api/teams/${id}/news`).then((n) => {
@@ -617,7 +641,7 @@ async function renderPlayers() {
   ]);
   state.firstWeek = d.first_week || 1;
   const myRoster = mine ? [...mine.starters, ...mine.bench] : [];
-  const dropOptions = `<option value="">No drop</option>${myRoster.map((p) => `<option value="${esc(p.id)}" ${p.locked ? 'disabled' : ''}>${esc(p.name)} (${esc(p.pos)})${p.locked ? ' locked' : ''}</option>`).join('')}`;
+  const dropOptions = `<option value="">No drop</option>${myRoster.map((p) => `<option value="${esc(p.id)}" ${p.locked && p.slot !== 'IR' ? 'disabled' : ''}>${esc(p.name)} (${esc(p.pos)})${p.slot === 'IR' ? ' IR' : p.locked ? ' locked' : ''}</option>`).join('')}`;
   const canAct = !!mine;
 
   // Bid counts never reveal who bid or how much; for an owner they count other teams only.
@@ -813,6 +837,94 @@ function appendLeague(msgs) {
   if (nearBottom || msgs.some((m) => m.mine)) body.scrollTop = body.scrollHeight;
 }
 
+// ------------------------------------------------------------ sign in and account
+function renderSignIn() {
+  document.title = 'Sign in';
+  if (state.me) { location.replace(`#team/${state.me.id}`); return; }
+  $app.innerHTML = `<section class="hero"><h1>Owner <em>Sign in</em></h1><p>Use the email on your team and the password you set.</p></section>
+    <div class="panel auth-panel">
+      <form id="signin-form" class="auth-form">
+        <label>Email<input type="email" id="si-email" autocomplete="username" required></label>
+        <label>Password<input type="password" id="si-pass" autocomplete="current-password" required></label>
+        <button class="btn primary" type="submit">Sign in</button>
+        <p class="pmeta" id="si-msg" role="alert"></p>
+      </form>
+      <p class="pmeta">First time here, or forgot your password? Open the private team link from the commissioner to set one. If you don't have it, ask the commissioner to reset your password.</p>
+    </div>`;
+  document.getElementById('si-email').focus();
+  document.getElementById('signin-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = e.submitter || e.target.querySelector('button');
+    const msg = document.getElementById('si-msg');
+    btn.disabled = true;
+    msg.textContent = '';
+    try {
+      const r = await api('/api/auth/login', { method: 'POST', body: { email: document.getElementById('si-email').value, password: document.getElementById('si-pass').value } });
+      state.token = r.token;
+      try { localStorage.setItem('gl_token', r.token); } catch { /* private mode */ }
+      await loadMe();
+      toast(`Signed in to ${r.team.name}`);
+      location.hash = `#team/${r.team.id}`;
+    } catch (err) {
+      msg.textContent = err.message;
+      btn.disabled = false;
+    }
+  });
+}
+
+async function signOut() {
+  await api('/api/auth/logout', { method: 'POST', body: {} }).catch(() => {});
+  try { localStorage.removeItem('gl_token'); } catch { /* ignore */ }
+  state.token = null;
+  await loadMe();
+  toast('Signed out');
+  location.hash = '#live';
+}
+
+// The account box on the owner's own team page: set a password the first time, change it later, sign out.
+function accountPanel() {
+  const me = state.me;
+  if (!me) return '';
+  if (!me.has_password) {
+    return `<div class="panel account-setup" id="account">
+      <h3>Set a password so you can sign in anywhere</h3>
+      ${me.email
+        ? `<p>Your private link only works on this browser. With a password you can sign in on any phone or computer using <b>${esc(me.email)}</b>.</p>
+          <form class="auth-form inline" data-pw-form>
+            <label>New password<input type="password" name="password" autocomplete="new-password" minlength="8" required></label>
+            <label>Confirm<input type="password" name="confirm" autocomplete="new-password" minlength="8" required></label>
+            <button class="btn primary" type="submit">Save password</button>
+          </form>`
+        : '<p>Your team has no email on file, and you sign in with your email. Ask the commissioner to add it, then come back here to set a password.</p>'}
+    </div>`;
+  }
+  return `<div class="panel" id="account">
+    <h3>Your account</h3>
+    <p class="muted">You sign in with <b>${esc(me.email)}</b>.</p>
+    <details><summary class="btn sm">Change password</summary>
+      <form class="auth-form inline" data-pw-form style="margin-top:12px">
+        <label>Current password<input type="password" name="current" autocomplete="current-password" required></label>
+        <label>New password<input type="password" name="password" autocomplete="new-password" minlength="8" required></label>
+        <label>Confirm<input type="password" name="confirm" autocomplete="new-password" minlength="8" required></label>
+        <button class="btn primary" type="submit">Save password</button>
+      </form>
+    </details>
+    <div class="toolbar"><button class="btn sm danger" id="sign-out">Sign out</button></div>
+  </div>`;
+}
+
+function bindAccountPanel(rerender) {
+  document.querySelector('[data-pw-form]')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    if (f.get('password') !== f.get('confirm')) return toast("The two new passwords don't match.", 'error');
+    const ok = await act(() => api('/api/me/password', { method: 'POST', body: { password: f.get('password'), current: f.get('current') || undefined } }),
+      state.me.has_password ? 'Password changed. Other devices were signed out.' : 'Password saved. Sign in with your email on any device.');
+    if (ok) { await loadMe(); rerender(); }
+  });
+  document.getElementById('sign-out')?.addEventListener('click', () => { if (confirm('Sign out on this device?')) signOut(); });
+}
+
 // ------------------------------------------------------------ commissioner
 // One request per position keeps each Worker run small enough for the free plan.
 async function syncAllPlayers(onStep) {
@@ -867,12 +979,13 @@ async function renderAdmin() {
 
     <div class="panel"><h3>Teams and owner links</h3>
       <p class="muted">Send each owner their private link. Anyone with it can manage that team.</p>
-      <div class="table-wrap"><table><thead><tr><th>Team</th><th>Owner</th><th class="r">FAAB</th><th class="r">Roster</th><th>Status</th><th>Last seen</th><th></th></tr></thead><tbody>
+      <div class="table-wrap"><table><thead><tr><th>Team</th><th>Owner</th><th class="r">FAAB</th><th class="r">Roster</th><th>Status</th><th>Login</th><th>Last seen</th><th></th></tr></thead><tbody>
       ${d.teams.map((t) => `<tr><td><span style="display:inline-flex;align-items:center;gap:8px">${teamLogo(t.id, t.logo_v, t.name, 'sm')}<a href="#team/${t.id}">${esc(t.name)}</a></span></td><td>${esc(t.owner)}<div class="pmeta">${esc(t.email || '')}</div></td>
         <td class="r">$${t.faab}</td><td class="r"><span ${t.roster_size > d.roster_max ? 'style="color:var(--wf-red);font-weight:700" title="Over the active roster limit"' : ''}>${t.roster_size}/${d.roster_max}</span>${t.ir_size ? ` <span class="pmeta">+${t.ir_size} IR</span>` : ''}</td><td>${t.eliminated_week ? `Cut wk ${lw(t.eliminated_week)}` : 'Alive'}</td>
+        <td>${t.has_password ? '<span class="badge alive">Password</span>' : `<span class="muted">Link only</span>${t.email ? '' : '<div class="pmeta" style="color:var(--wf-red)">No email</div>'}`}</td>
         <td>${isOnline(t.id) ? '<span class="online-chip"><span class="live-dot"></span>Online</span>' : t.last_seen ? `<span class="muted">${ago(t.last_seen)}</span>` : '<span class="muted">Never</span>'}</td>
         <td class="r" style="white-space:nowrap"><button class="btn sm" data-edit="${t.id}">Edit</button> <button class="btn sm" data-copy="${esc(link(t))}">Copy link</button> <button class="btn sm" data-regen="${t.id}">New link</button></td></tr>
-        ${state.editTeam === t.id ? `<tr class="edit-row"><td colspan="7">
+        ${state.editTeam === t.id ? `<tr class="edit-row"><td colspan="8">
           <div class="edit-grid">
             <label>Team name<input id="ed-name" value="${esc(t.name)}"></label>
             <label>Owner<input id="ed-owner" value="${esc(t.owner)}"></label>
@@ -883,6 +996,7 @@ async function renderAdmin() {
             <button class="btn primary sm" data-save-team="${t.id}">Save team</button>
             <button class="btn sm" data-cancel-edit>Cancel</button>
             ${t.logo_v ? `<button class="btn sm danger" data-rm-logo="${t.id}">Remove team logo</button>` : ''}
+            <button class="btn sm danger" data-reset-pw="${t.id}" data-name="${esc(t.name)}">Reset password</button>
           </div>
           ${t.eliminated_week ? '' : '<div class="adm-roster" id="adm-roster"><p class="muted">Loading roster</p></div>'}
           ${t.eliminated_week ? '' : `<div class="cut-box">
@@ -894,7 +1008,7 @@ async function renderAdmin() {
             </div>
             <div class="toolbar"><button class="btn danger sm" data-cut="${t.id}" data-name="${esc(t.name)}">Cut team</button></div>
           </div>`}
-        </td></tr>` : ''}`).join('') || '<tr><td colspan="7" class="muted">No teams yet. Import a CSV above.</td></tr>'}
+        </td></tr>` : ''}`).join('') || '<tr><td colspan="8" class="muted">No teams yet. Import a CSV above.</td></tr>'}
       </tbody></table></div>
     </div>
 
@@ -1002,6 +1116,16 @@ async function renderAdmin() {
     };
     if (await act(() => api(`/api/admin/teams/${e.currentTarget.dataset.saveTeam}`, { method: 'PUT', admin: true, body }), 'Team saved')) {
       state.editTeam = null;
+      renderAdmin();
+    }
+  });
+  $app.querySelector('[data-reset-pw]')?.addEventListener('click', async (e) => {
+    const b = e.currentTarget;
+    if (!confirm(`Reset ${b.dataset.name}'s password? Their password is cleared, they're signed out everywhere, and their old link stops working. You'll get a new link to send them.`)) return;
+    let r;
+    if (await act(async () => { r = await api(`/api/admin/teams/${b.dataset.resetPw}/reset-password`, { method: 'POST', admin: true, body: {} }); }, 'Password reset')) {
+      const link = `${location.origin}/#join/${r.token}`;
+      try { await navigator.clipboard.writeText(link); toast('Password reset. New link copied, send it to the owner.'); } catch { prompt('Send this new link to the owner', link); }
       renderAdmin();
     }
   });
